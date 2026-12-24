@@ -259,7 +259,8 @@ exec sh -c "$last"
 // container's entrypoint and arguments as given, on docker's own standard
 // input, with the stand-in runner run.sh in place of the image's. While the
 // file broken exists, run fails as docker does when it cannot start a
-// container: it prints broken's words and exits 125.
+// container: it prints broken's words and exits 125. stop -t N sends the
+// container SIGTERM and kills it once N seconds pass; rm kills it at once.
 const fakeDocker = `#!/bin/bash
 d=$E2E_DIR/docker
 printf '%s\n' "$*" >> "$d/docker.log"
@@ -284,6 +285,19 @@ run)
   for a in "$@"; do [ "$a" = /home/runner/run.sh ] && a=$d/run.sh; args+=("$a"); done
   export d name
   exec "$entry" "${args[@]}"
+  ;;
+stop)
+  if [ -e "$d/$name.pid" ]; then
+    read pid agent < "$d/$name.pid"
+    kill -TERM "$pid"
+    for ((i = 0; i < $3 * 20; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+    kill -KILL "$pid" 2>/dev/null
+    rm -f "$d/$name.pid"
+    echo "$name"
+    exit 0
+  fi
+  echo "Error response from daemon: No such container: $name" >&2
+  exit 1
   ;;
 rm)
   if [ -e "$d/$name.pid" ]; then
@@ -655,6 +669,7 @@ func TestJobRunsThroughTheAgentAndOutlivesACoordinatorRestart(t *testing.T) {
 		" -v " + runnerUp(t) + ":/opt/runner-up/runner-up:ro -v " + hook +
 		":/opt/runner-up/fork-guard.sh:ro -e ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/runner-up/fork-guard.sh" +
 		fmt.Sprintf(" -e RUNNER_UP_CORES=%d -e RUNNER_UP_MEMORY_MB=%d", place.Cores, place.MemoryMB) +
+		" -e RUNNER_MANUALLY_TRAP_SIG=1" +
 		" --entrypoint /bin/sh " + agent.DefaultDockerImage + ` -c read -r ACTIONS_RUNNER_INPUT_JITCONFIG && export ACTIONS_RUNNER_INPUT_JITCONFIG && exec "$@" runner-up /home/runner/run.sh`
 	if !slices.Contains(docker, wantDocker) {
 		t.Errorf("docker ran %q, want %q among them", docker, wantDocker)

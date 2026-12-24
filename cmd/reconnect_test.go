@@ -74,11 +74,12 @@ func (e *e2e) sshCalls(word string) int {
 	return n
 }
 
-// dockerRemovals counts the stand-in docker's removals of box-1's container.
+// dockerRemovals counts the stand-in docker's stops and removals of box-1's
+// container: either ends it.
 func (e *e2e) dockerRemovals() int {
 	n := 0
 	for _, line := range e.lines(filepath.Join(e.dir, "docker", "docker.log")) {
-		if strings.HasPrefix(line, "rm ") && strings.HasSuffix(line, " runner-up-box-1") {
+		if (strings.HasPrefix(line, "rm ") || strings.HasPrefix(line, "stop ")) && strings.HasSuffix(line, " runner-up-box-1") {
 			n++
 		}
 	}
