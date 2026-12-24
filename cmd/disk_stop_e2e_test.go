@@ -18,8 +18,11 @@ import (
 )
 
 // diskTart is a stand-in tart whose machines are folders of $TART_HOME, as
-// Tart's are, each with a disk of its own. Its guest is this computer running
-// the stand-in runner, whatever script the agent hands it.
+// Tart's are, each with a disk of its own. Its guest is this computer: it
+// runs the stand-in runner in place of the script the agent hands it, keeping
+// the runner's process number where that script would, and runs any other
+// command as given, with the machine's folder as its home, so the agent's
+// stop reaches the runner as in a clone.
 const diskTart = `#!/bin/bash
 t=$TART_HOME/vms
 mkdir -p "$t"
@@ -41,7 +44,12 @@ run)
   trap 'rm -f "$v/running"; exit 0' TERM INT
   while [ -e "$v/running" ]; do sleep 0.05; done;;
 exec)
-  if [ "$1" != -i ]; then [ -e "$t/$1/running" ]; exit; fi
+  if [ "$1" != -i ]; then
+    v=$t/$1; shift
+    [ -e "$v/running" ] || exit
+    HOME=$v exec "$@"
+  fi
+  mkdir -p "$t/$2/.runner-up" && echo $$ > "$t/$2/.runner-up/runner.pid"
   read -r ACTIONS_RUNNER_INPUT_JITCONFIG
   export ACTIONS_RUNNER_INPUT_JITCONFIG d=$E2E_DIR/docker name=$2
   exec "$d/run.sh";;
