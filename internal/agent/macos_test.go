@@ -432,6 +432,7 @@ func TestStoppedTartRunnerHasTimeToTellGitHubItsJobEnded(t *testing.T) {
 	t.Cleanup(func() { runnerArchive = had })
 	t.Setenv("MAC_DIR", m.dir)
 	t.Setenv("PATH", filepath.Join(m.dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// The clone runs Self as its resource reader, which runs run.sh.
 	a := &AgentRun{Provider: config.ProviderTart, Place: "mac-4", Cores: 4, MemoryMB: 8192, Image: sequoia,
 		BootTimeout: 30 * time.Second, GuestCheck: time.Second, StateDir: m.state, Self: runnerUpWithFakeRunner(t)}
 	runner := filepath.Join(m.vm(CloneName("mac-4")), "home", "actions-runner")
