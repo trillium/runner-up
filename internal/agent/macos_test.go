@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kunchenguid/runner-up/internal/config"
 	"github.com/kunchenguid/runner-up/internal/testbin"
 	"github.com/kunchenguid/runner-up/internal/testrun"
 )
@@ -43,7 +45,10 @@ import (
 // prints what GitHub's runner prints and waits for the test. tart is a
 // stand-in that keeps its virtual machines as folders, runs a "VM" as a
 // process, and runs `tart exec` here with the guest's home folder and
-// shared folder mapped to folders of the test.
+// shared folder mapped to folders of the test. Like tart with its guest
+// agent, it runs a `tart exec` command in a process group of its own and
+// kills that group outright once the tart exec is ended by a signal, which
+// tart exec does not pass on.
 
 // fakeRunSH is the stand-in runner's run.sh. It records what the runner
 // would read from its environment, then waits for go, starts a job that
@@ -110,7 +115,11 @@ exec)
     for i in "${!args[@]}"; do
       [ "${args[$i]}" = "/Volumes/My Shared Files/runner-up" ] && args[$i]=$(cat "$v/share")
     done
-    HOME=$v/home exec "${args[@]}";;
+    set -m
+    HOME=$v/home "${args[@]}" <&0 &
+    g=$!
+    trap 'kill -KILL -$g 2>/dev/null; exit 143' TERM INT
+    wait $g;;
   esac;;
 stop)
   v=$t/vms/${@: -1}
@@ -407,6 +416,39 @@ func TestTartPlaceEndsTheJobWhenTheClonesMacOSRestarts(t *testing.T) {
 	if alive(m.pid("runner.pid")) {
 		t.Error("the runner's tart exec outlived the restart")
 	}
+}
+
+// Intent as in stop_test.go, in a tart clone: a stop reaches the runner in a
+// tart exec of its own, since tart exec passes on no signal and, once ended,
+// has the guest agent kill the runner's process group outright.
+func TestStoppedTartRunnerHasTimeToTellGitHubItsJobEnded(t *testing.T) {
+	m := newTartMac(t)
+	archive := filepath.Join(t.TempDir(), "runner.tar.gz")
+	if err := writeTarGz(archive, "run.sh", stoppableRunner()); err != nil {
+		t.Fatal(err)
+	}
+	had := runnerArchive
+	runnerArchive = archive
+	t.Cleanup(func() { runnerArchive = had })
+	t.Setenv("MAC_DIR", m.dir)
+	t.Setenv("PATH", filepath.Join(m.dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	a := &AgentRun{Provider: config.ProviderTart, Place: "mac-4", Cores: 4, MemoryMB: 8192, Image: sequoia,
+		BootTimeout: 30 * time.Second, GuestCheck: time.Second, StateDir: m.state, Self: runnerUpWithFakeRunner(t)}
+	runner := filepath.Join(m.vm(CloneName("mac-4")), "home", "actions-runner")
+	stopsLater(t, runner)
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	ended := make(chan error, 1)
+	go func() { ended <- tartProvider{}.run(ctx, a, registration, io.Discard) }()
+	m.eventually("the runner listens in the clone", nil, func() bool { return exists(filepath.Join(runner, "listener.pid")) })
+
+	stop()
+	stopped := time.Now()
+	if err := testrun.Receive(t, ended, "the stopped place to end"); err != nil {
+		t.Fatal(err)
+	}
+	toldGitHub(t, runner, stopped)
 }
 
 func TestTartPlaceWaitsForAFreeMacOSVM(t *testing.T) {

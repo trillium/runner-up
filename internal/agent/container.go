@@ -78,9 +78,16 @@ func (p appleContainerProvider) run(ctx context.Context, a *AgentRun, jit string
 		return fmt.Errorf("container: %w", err)
 	}
 	stop := func() {
-		c, cancel := context.WithTimeout(context.Background(), time.Minute)
+		c, cancel := context.WithTimeout(context.Background(), runnerStopGrace+time.Minute)
 		defer cancel()
-		exec.CommandContext(c, "container", "delete", "--force", appleContainerName(a.Place)).Run()
+		// container stop sends SIGTERM through the guest's init to the guest
+		// program, which passes it on to run.sh and waits; run.sh waits for
+		// the listener to tell GitHub (trapStopVar). The tool kills what is
+		// left after the grace. Deleting with --force would kill it all at once.
+		grace := strconv.Itoa(int(runnerStopGrace / time.Second))
+		if exec.CommandContext(c, "container", "stop", "--time", grace, appleContainerName(a.Place)).Run() != nil {
+			exec.CommandContext(c, "container", "delete", "--force", appleContainerName(a.Place)).Run()
+		}
 	}
 	err = waitOrStop(ctx, cmd, stop, time.Minute)
 	if ctx.Err() != nil {

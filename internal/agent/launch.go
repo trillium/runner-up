@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/kunchenguid/runner-up/internal/config"
 	"github.com/kunchenguid/runner-up/internal/quote"
@@ -32,13 +33,25 @@ const (
 	registrationVar = "ACTIONS_RUNNER_INPUT_JITCONFIG"
 	// hookVar is the runner's job-started hook, the fork guard.
 	hookVar = "ACTIONS_RUNNER_HOOK_JOB_STARTED"
+	// trapStopVar makes GitHub's run.sh catch SIGTERM, pass it on to the
+	// runner's listener as SIGINT and wait for the listener, as GitHub's own
+	// runner image sets it. Without it run.sh ends at once on SIGTERM, and a
+	// container or VM is torn down once run.sh has ended, the listener with
+	// it, before the listener has told GitHub its job ended.
+	trapStopVar = "RUNNER_MANUALLY_TRAP_SIG"
 )
+
+// runnerStopGrace is how long a stopped container's or VM's runner has to end
+// its job and tell GitHub before its place is torn down: as long as GitHub's
+// runner itself waits for its job once it is told to stop.
+const runnerStopGrace = 30 * time.Second
 
 // runnerLaunch is what runner-up hands a place's runner besides its
 // registration.
 type runnerLaunch struct {
 	// Env is runner-up's variables for the runner, NAME=value: the place's
-	// size and, unless forks are allowed, hookVar naming Hook.
+	// size, unless forks are allowed hookVar naming Hook, and trapStopVar
+	// where a stop reaches run.sh (trapStop).
 	Env []string
 	// Hook is the fork guard's hook file as the runner sees it, and Guard
 	// that file's content. Both are empty when forks are allowed.
@@ -63,6 +76,15 @@ func (a *AgentRun) launch(hook, guard string) runnerLaunch {
 	return l
 }
 
+// trapStop is l for a place stopped by a signal to run.sh, which then waits
+// for the listener (trapStopVar). A host place signals the runner's whole
+// group instead: there run.sh must not move the listener to a group of its
+// own, out of reach of the kill that ends what the job left running.
+func (l runnerLaunch) trapStop() runnerLaunch {
+	l.Env = append(l.Env, trapStopVar+"=1")
+	return l
+}
+
 // Where each kind of place keeps the fork guard, and what runs it.
 
 // dockerGuest is where a container sees runner-up and its hook, mounted
@@ -70,7 +92,7 @@ func (a *AgentRun) launch(hook, guard string) runnerLaunch {
 const dockerGuest = "/opt/runner-up"
 
 func (dockerProvider) launch(a *AgentRun) runnerLaunch {
-	return a.launch(dockerGuest+"/fork-guard.sh", ForkGuardHook(dockerGuest+"/runner-up"))
+	return a.launch(dockerGuest+"/fork-guard.sh", ForkGuardHook(dockerGuest+"/runner-up")).trapStop()
 }
 
 // jobDir is a host place's job folder, removed after the job.
@@ -87,7 +109,7 @@ func (p hostProvider) launch(a *AgentRun) runnerLaunch {
 const kvmGuest = "/home/runner/.runner-up"
 
 func (kvmProvider) launch(a *AgentRun) runnerLaunch {
-	return a.launch(kvmGuest+"/fork-guard.sh", ForkGuardHook(kvmGuest+"/runner-up"))
+	return a.launch(kvmGuest+"/fork-guard.sh", ForkGuardHook(kvmGuest+"/runner-up")).trapStop()
 }
 
 // tartGuest is where a tart clone keeps runner-up and its hook: in its user's
@@ -99,7 +121,7 @@ const (
 )
 
 func (tartProvider) launch(a *AgentRun) runnerLaunch {
-	return a.launch(tartGuest+"/fork-guard.sh", tartGuard)
+	return a.launch(tartGuest+"/fork-guard.sh", tartGuard).trapStop()
 }
 
 // A Linux guest - a Hyper-V VM or an Apple container guest - cannot run
@@ -122,7 +144,7 @@ func (hypervProvider) launch(a *AgentRun) runnerLaunch {
 }
 
 func (appleContainerProvider) launch(a *AgentRun) runnerLaunch {
-	return a.launch(linuxGuestDir+"/fork-guard.sh", linuxGuestGuard)
+	return a.launch(linuxGuestDir+"/fork-guard.sh", linuxGuestGuard).trapStop()
 }
 
 // An account job's hook is a PowerShell script in its folder: the runner

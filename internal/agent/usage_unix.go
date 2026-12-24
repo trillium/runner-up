@@ -218,7 +218,7 @@ func MeasureMain(args []string) int {
 		return 1
 	}
 	finish := measureGuest()
-	err := waitOrStop(ctx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, 30*time.Second)
+	err := waitOrStop(ctx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, runnerStopGrace)
 	writeUsage(os.Stdout, finish())
 	code := ExitCode(err)
 	if code < 0 {

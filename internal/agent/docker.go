@@ -43,9 +43,15 @@ func (p dockerProvider) run(ctx context.Context, a *AgentRun, jit string, out io
 		return fmt.Errorf("docker: %w", err)
 	}
 	stop := func() {
-		c, cancel := context.WithTimeout(context.Background(), time.Minute)
+		c, cancel := context.WithTimeout(context.Background(), runnerStopGrace+time.Minute)
 		defer cancel()
-		exec.CommandContext(c, "docker", "rm", "-f", containerName(a.Place)).Run()
+		// docker stop sends SIGTERM to the container's first process, run.sh,
+		// which waits for the listener to tell GitHub (trapStopVar), and kills
+		// what is left after the grace. docker rm -f would kill it all at once.
+		grace := strconv.Itoa(int(runnerStopGrace / time.Second))
+		if exec.CommandContext(c, "docker", "stop", "-t", grace, containerName(a.Place)).Run() != nil {
+			exec.CommandContext(c, "docker", "rm", "-f", containerName(a.Place)).Run()
+		}
 	}
 	err := waitOrStop(ctx, cmd, stop, time.Minute)
 	if ctx.Err() != nil {

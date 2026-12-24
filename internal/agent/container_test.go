@@ -6,11 +6,14 @@ package agent
 // fresh Linux guest per job from its image, sized to the job; the registration
 // reaches the guest only on its standard input, after runner-up's guest
 // program, so `container inspect` and the image never hold it; the guest runs
-// the pinned runner with the fork guard; a stopped place force-deletes its
-// guest, and the next job deletes whatever an agent killed outright left.
+// the pinned runner with the fork guard; a stopped place stops its guest
+// with the container tool's own stop, and the next job deletes whatever an
+// agent killed outright left.
 //
 // container is a stand-in that records what it was asked and, for run, the
-// guest's standard input, then waits until its guest is deleted.
+// guest's standard input, then waits until its guest is deleted or stopped.
+// Like the guest program with its runner, its guest ends after SIGTERM once
+// $CONTAINER_TELL seconds pass, and leaves told-github.
 
 import (
 	"archive/tar"
@@ -26,6 +29,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,8 +47,17 @@ run)
   cat > "$d/stdin"
   [ -z "${CONTAINER_FAIL:-}" ] || { echo "Error: notFound: image"; exit 1; }
   echo $$ > "$d/guest.pid"
+  trap 'sleep "${CONTAINER_TELL:-0}"; : > "$d/told-github"; rm -f "$d/guest.pid"; exit 0' TERM
   echo "runner-up guest: starting the runner"
   until [ -e "$d/deleted" ]; do sleep 0.05; done
+  ;;
+stop)
+  # container stop --time N: SIGTERM, then the guest is killed after N seconds.
+  p=$(cat "$d/guest.pid" 2>/dev/null) || { echo "Error: notFound: \"container with ID ${*: -1} not found\""; exit 1; }
+  kill -TERM "$p"
+  for ((i = 0; i < $3 * 20; i++)); do [ -e "$d/guest.pid" ] || exit 0; sleep 0.05; done
+  touch "$d/deleted"
+  rm -f "$d/guest.pid"
   ;;
 delete)
   [ -e "$d/guest.pid" ] || { echo "Error: notFound: \"container with ID ${*: -1} not found\""; exit 1; }
@@ -137,13 +150,26 @@ func TestContainerGuestGetsTheRegistrationOnlyOnItsInput(t *testing.T) {
 		t.Errorf("after the program the guest reads %q, want the registration", rest[n:])
 	}
 
-	// Stopping the place deletes its guest.
 	if err := stop(); err != nil {
 		t.Errorf("a stopped place reported %v", err)
 	}
+}
+
+// Intent as in stop_test.go. A stopped place stops its guest with the
+// container tool's stop, which sends the guest SIGTERM and gives it the
+// runner's grace; deleting the guest with --force killed it at once.
+func TestStoppedContainerGuestHasTimeToTellGitHubItsJobEnded(t *testing.T) {
+	dir := standInContainer(t)
+	t.Setenv("CONTAINER_TELL", strconv.Itoa(int(tellGitHub/time.Second)))
+	_, _, stop := startContainerGuest(t, dir, containerPlace(t))
+	stopped := time.Now()
+	if err := stop(); err != nil {
+		t.Errorf("a stopped place reported %v", err)
+	}
+	toldGitHub(t, dir, stopped)
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
-	if !strings.Contains(string(calls), "delete runner-up-mini-linux1") {
-		t.Errorf("stopping the place did not delete its guest: %s", calls)
+	if !strings.Contains(string(calls), "stop runner-up-mini-linux1") {
+		t.Errorf("stopping the place did not stop its guest: %s", calls)
 	}
 }
 
@@ -170,17 +196,17 @@ def urlopen(url, timeout=None):
     record(download=url)
     return real_open(served, "rb")
 urllib.request.urlopen = urlopen
-real_run = subprocess.run
-def run(args, **kw):
-    args = [moved(a) for a in args]
-    if args[0] == "chown":
-        record(chown=args)
-        return subprocess.CompletedProcess(args, 0)
-    if "user" in kw:
-        record(user=kw.pop("user"), group=kw.pop("group"), extra_groups=kw.pop("extra_groups"))
-    kw["cwd"] = moved(kw.get("cwd"))
-    return real_run(args, **kw)
-subprocess.run = run
+class Popen(subprocess.Popen):
+    def __init__(self, args, **kw):
+        args = [moved(a) for a in args]
+        if args[0] == "chown":
+            record(chown=args)
+            args = ["true"]
+        if "user" in kw:
+            record(user=kw.pop("user"), group=kw.pop("group"), extra_groups=kw.pop("extra_groups"))
+        kw["cwd"] = moved(kw.get("cwd"))
+        super().__init__(args, **kw)
+subprocess.Popen = Popen
 def execv(path, argv):
     spec = importlib.util.spec_from_file_location("guest", moved(argv[1]))
     g = importlib.util.module_from_spec(spec)
@@ -192,14 +218,27 @@ os.makedirs(os.path.join(root, "home/runner"))
 exec(bootstrap, {"__name__": "__main__"})
 `
 
-// standInRunner is a runner release archive whose run.sh writes the
-// environment it runs with beside itself.
-func standInRunner(t *testing.T, path string) string {
+// pinStandInRunner writes a Linux runner release archive holding run.sh to
+// path and pins it in place of GitHub's release for the test.
+func pinStandInRunner(t *testing.T, path, run string) {
+	t.Helper()
+	key := "linux-" + runnerArch()
+	pinned, had := runnerSHA256[key]
+	runnerSHA256[key] = standInRunner(t, path, run)
+	t.Cleanup(func() {
+		if had {
+			runnerSHA256[key] = pinned
+		} else {
+			delete(runnerSHA256, key)
+		}
+	})
+}
+
+func standInRunner(t *testing.T, path, run string) string {
 	t.Helper()
 	var b bytes.Buffer
 	gz := gzip.NewWriter(&b)
 	tw := tar.NewWriter(gz)
-	run := "#!/bin/sh\nenv > runner.env\necho 'Running job: build'\n"
 	tw.WriteHeader(&tar.Header{Name: "run.sh", Mode: 0o755, Size: int64(len(run))})
 	tw.Write([]byte(run))
 	tw.Close()
@@ -222,16 +261,8 @@ func TestContainerGuestRunsThePinnedRunnerWithTheForkGuard(t *testing.T) {
 	}
 	work := t.TempDir()
 	release := filepath.Join(work, "release.tar.gz")
-	key := "linux-" + runnerArch()
-	pinned, had := runnerSHA256[key]
-	runnerSHA256[key] = standInRunner(t, release)
-	t.Cleanup(func() {
-		if had {
-			runnerSHA256[key] = pinned
-		} else {
-			delete(runnerSHA256, key)
-		}
-	})
+	// The stand-in run.sh writes the environment it runs with beside itself.
+	pinStandInRunner(t, release, "#!/bin/sh\nenv > runner.env\necho 'Running job: build'\n")
 	dir := standInContainer(t)
 	args, in, stop := startContainerGuest(t, dir, containerPlace(t))
 	stop()
@@ -321,6 +352,52 @@ func TestContainerGuestRunsThePinnedRunnerWithTheForkGuard(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "home/runner/actions-runner/runner.env")); err == nil {
 		t.Error("the guest ran a runner whose download does not match its pin")
+	}
+}
+
+// Intent as in stop_test.go, inside the guest: an Apple container guest ends
+// with its guest program, which a stop's SIGTERM reaches through the guest's
+// init. The guest program passes it on to run.sh, which waits for its
+// listener (RUNNER_MANUALLY_TRAP_SIG, which the place sets), and ends only
+// once its runner has.
+func TestStoppedContainerGuestProgramWaitsForItsRunner(t *testing.T) {
+	py := python(t)
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("no tar")
+	}
+	release := filepath.Join(t.TempDir(), "release.tar.gz")
+	pinStandInRunner(t, release, stoppableRunner())
+	dir := standInContainer(t)
+	args, in, stop := startContainerGuest(t, dir, containerPlace(t))
+	stop()
+
+	root := t.TempDir()
+	runner := filepath.Join(root, "home/runner/actions-runner")
+	stopsLater(t, runner)
+	cmd := testrun.Command(t, py, "-I", "-c", guestHarness, root, release, args[len(args)-1])
+	cmd.Stdin = strings.NewReader(in)
+	// A file, not a pipe: the guest program's end, not its runner's, ends
+	// Wait.
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	waitFor(t, filepath.Join(runner, "listener.pid"))
+
+	cmd.Process.Signal(syscall.SIGTERM)
+	stopped := time.Now()
+	err = testrun.Receive(t, ended, "the stopped guest program to end")
+	toldGitHub(t, runner, stopped)
+	said, _ := os.ReadFile(out.Name())
+	if ExitCode(err) != 0 || !strings.Contains(string(said), "runner-up guest: the runner ended with 0") {
+		t.Errorf("the stopped guest program ended with %d:\n%s", ExitCode(err), said)
 	}
 }
 

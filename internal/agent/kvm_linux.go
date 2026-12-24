@@ -145,13 +145,7 @@ func (p kvmProvider) run(ctx context.Context, a *AgentRun, jit string, out io.Wr
 	}
 	done := make(chan error, 1)
 	go func() { done <- session.Wait() }()
-	select {
-	case <-done:
-	case <-qemuDone:
-		return fmt.Errorf("the virtual machine stopped while the runner ran")
-	case <-ctx.Done():
-	}
-	return nil
+	return waitOrStopSession(ctx, session, done, qemuDone)
 }
 
 // overlay makes the place's disk: a copy-on-write layer over the base image.

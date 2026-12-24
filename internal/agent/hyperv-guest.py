@@ -28,6 +28,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -209,7 +210,7 @@ def main():
         env = runner_env(jit, image_environment())
         del jit
         say("starting the runner")
-        code = subprocess.run(
+        proc = subprocess.Popen(
             [os.path.join(runner, "run.sh")],
             cwd=runner,
             env=env,
@@ -219,7 +220,13 @@ def main():
             stdin=subprocess.DEVNULL,
             stdout=wfd,
             stderr=subprocess.STDOUT,
-        ).returncode
+        )
+        if container:
+            # A stopped container's init sends this program SIGTERM. The guest
+            # ends with this program, so it passes the signal on to run.sh
+            # and waits for the runner to tell GitHub its job ended.
+            signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
+        code = proc.wait()
         say("the runner ended with %d" % code)
     except Exception as e:
         say("failed: %s" % e)

@@ -50,8 +50,9 @@ const (
 // user has signed in. It starts the runner under the resource reader, with
 // l's variables and, unless forks are allowed, the fork guard as its
 // job-started hook. The runner runs that hook's path unquoted, so it lives
-// in the home folder, not under the share's spaces. Its arguments are the
-// share and the tool cache.
+// in the home folder, not under the share's spaces. It leaves its process
+// number, which the resource reader takes over, in tartRunnerPID for a stop.
+// Its arguments are the share and the tool cache.
 func tartScript(l runnerLaunch) string {
 	return `set -eu
 share=$1
@@ -67,9 +68,20 @@ tar xzf "$share/runner.tar.gz" -C "$HOME/actions-runner"
 cp "$share/runner-up" ` + shellWord(tartGuest+"/runner-up") + `
 chmod 0755 ` + shellWord(tartGuest+"/runner-up") + `
 ` + shellLaunch(l) + `cd "$HOME/actions-runner"
+echo $$ > ` + shellWord(tartRunnerPID) + `
 exec ` + shellWord(tartGuest+"/runner-up") + ` agent measure -- ./run.sh
 `
 }
+
+// tartRunnerPID is where a clone keeps the process number of the resource
+// reader that runs its runner.
+const tartRunnerPID = tartGuest + "/runner.pid"
+
+// tartStopScript asks the clone's resource reader to stop: it passes SIGTERM
+// on to run.sh and waits for the runner (trapStopVar). Signalling tart exec
+// would not reach it: tart exec passes on no signal, and once it has ended the
+// guest agent kills the runner's process group outright.
+var tartStopScript = `kill -TERM "$(cat ` + shellWord(tartRunnerPID) + `)"`
 
 func (tartProvider) shareDir(a *AgentRun) string { return filepath.Join(a.Dir(), "share") }
 
@@ -176,7 +188,20 @@ func (p tartProvider) run(ctx context.Context, a *AgentRun, jit string, out io.W
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("tart exec: %w", err)
 	}
-	waitOrStop(jobCtx, cmd, func() { cmd.Process.Signal(syscall.SIGTERM) }, 30*time.Second)
+	stop := func() {
+		if ctx.Err() != nil {
+			c, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if exec.CommandContext(c, "tart", "exec", vm, "/bin/bash", "-c", tartStopScript).Run() == nil {
+				return
+			}
+		}
+		// The clone restarted or stopped, taking its runner with it, or the
+		// runner had not started.
+		cmd.Process.Signal(syscall.SIGTERM)
+	}
+	// The resource reader waits runnerStopGrace for run.sh, then ends.
+	waitOrStop(jobCtx, cmd, stop, runnerStopGrace+15*time.Second)
 	select {
 	case <-restarted:
 		return fmt.Errorf("the clone's macOS restarted during the job")
